@@ -1,0 +1,30 @@
+# Secrets : jamais dans le dépôt
+.env
+.env.*
+!.env.example
+deploy.env
+secrets/
+google_client.json
+google_token
+*token*
+!**/*.py
+*key*
+!keyproxy/
+!**/*.py
+*.pem
+
+# Données et sauvegardes
+data/
+qdrant/
+backups/
+browser-perso-data/
+homeassistant-data/
+*.bak*
+
+# Divers
+__pycache__/
+*.pyc
+.DS_Store
+nodbridge-data/
+pcbridge-data/
+printer-data/

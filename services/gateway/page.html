@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="referrer" content="no-referrer"><title>HomeGofer — navigateur</title>
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#eee;font:15px system-ui,sans-serif;overflow:hidden}
+  #bar{position:fixed;top:0;left:0;right:0;height:44px;display:flex;align-items:center;gap:8px;padding:0 10px;background:#1d1d1f;z-index:2}
+  #bar b{flex:1;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  button{border:0;border-radius:8px;padding:8px 12px;font:inherit;cursor:pointer}
+  #done{background:#2e7d32;color:#fff} #kb{background:#333;color:#eee}
+  #screen{position:fixed;top:44px;left:0;right:0;bottom:0}
+  #msg{position:fixed;inset:44px 0 0 0;display:flex;align-items:center;justify-content:center;text-align:center;padding:20px}
+  #kbin{position:fixed;left:-1000px;top:0;opacity:0}
+</style></head><body>
+<div id="bar"><b id="title">HomeGofer · connexion</b><button id="kb">⌨️</button><button id="done">✅ J'ai fini</button></div>
+<div id="screen"></div><div id="msg">Connexion…</div><input id="kbin" autocomplete="off" autocapitalize="off">
+<script type="module">
+import RFB from "./novnc/core/rfb.js";
+const msg = document.getElementById("msg");
+const r = await fetch("./cle", {credentials: "same-origin", cache: "no-store"});
+if (!r.ok) { msg.textContent = "Accès expiré. Redemande un lien à HomeGofer."; throw new Error("expiré"); }
+const {password, reason} = await r.json();
+if (reason) document.getElementById("title").textContent = "HomeGofer · " + reason;
+const proto = location.protocol === "https:" ? "wss:" : "ws:";
+const rfb = new RFB(document.getElementById("screen"), proto + "//" + location.host + location.pathname.replace(/[^/]*$/, "") + "ws",
+                    {credentials: {password}});
+rfb.scaleViewport = true; rfb.resizeSession = false; rfb.qualityLevel = 6; rfb.compressionLevel = 2;
+rfb.addEventListener("connect", () => { msg.style.display = "none"; });
+rfb.addEventListener("disconnect", () => { msg.style.display = "flex"; msg.textContent = "Déconnecté. Si c'est fini, retourne dans Telegram."; });
+// Clavier du téléphone : un champ caché relaie les touches vers le navigateur distant.
+const kbin = document.getElementById("kbin");
+document.getElementById("kb").onclick = () => kbin.focus();
+kbin.addEventListener("input", e => { for (const ch of e.target.value) rfb.sendKey(ch.codePointAt(0)); e.target.value = ""; });
+kbin.addEventListener("keydown", e => {
+  const map = {Backspace: 0xff08, Enter: 0xff0d, Tab: 0xff09, Escape: 0xff1b};
+  if (map[e.key]) { rfb.sendKey(map[e.key], e.key); e.preventDefault(); }
+});
+document.getElementById("done").onclick = async () => {
+  await fetch("./fini", {method: "POST", credentials: "same-origin"});
+  rfb.disconnect();
+  msg.style.display = "flex";
+  msg.textContent = "Merci ! Accès fermé. Retourne dans Telegram et appuie sur « J'ai fini » pour que je reprenne.";
+};
+</script></body></html>

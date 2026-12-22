@@ -1,0 +1,15 @@
+{
+  "_doc": "Liste blanche Home Assistant de HomeGofer. read = lecture seule ; direct = action sans confirmation ; confirm = bouton Confirmer. Les actions de sécurité (déverrouiller, désarmer, ouvrir un garage) exigent toujours Confirmer et sont refusées dans les tâches planifiées. Une entité absente est invisible.",
+  "rules": {
+    "light.salon": "direct",
+    "cover.volet_salon": "direct",
+    "climate.thermostat": "direct",
+    "fan.ventilateur": "direct",
+    "media_player.enceinte": "direct",
+    "script.bonne_nuit": "confirm",
+    "switch.prise": "confirm",
+    "sensor.*": "read",
+    "binary_sensor.*": "read",
+    "weather.*": "read"
+  }
+}

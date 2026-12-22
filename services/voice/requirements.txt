@@ -1,0 +1,4 @@
+aiohttp>=3.14,<4
+faster-whisper==1.2.1
+piper-tts==1.9.1
+av==16.1.0                # faster-whisper 1.2.1 passe metadata_errors, retiré dans les versions récentes de PyAV

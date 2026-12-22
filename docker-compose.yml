@@ -1,0 +1,338 @@
+name: homegofer
+
+# HomeGofer : chaque service ne voit que ce dont il a besoin.
+# Adresses, dossiers et domaines : à définir dans .env (voir .env.example). SERVER_IP = IP locale du serveur.
+#   egress     : accès Internet / réseau local (bot, proxy de clé, voix)
+#   backend    : réseau interne SANS Internet (bot, Qdrant, voix, proxy de clé)
+#   browsernet : uniquement le bot et le navigateur ; le navigateur ne voit ni Qdrant, ni la voix, ni le proxy
+#   persoweb   : accès Internet du navigateur connecté, seul sur ce réseau
+#   persoctl   : réseau interne entre le bot et le contrôleur du navigateur connecté (rien d'autre)
+#
+# Secrets : fichiers dans ./secrets/ (droits 400), montés seulement là où il faut.
+#   secrets/telegram_bot_token  -> bot (propriétaire 99:100)
+#   secrets/anthropic_api_key   -> keyproxy (propriétaire 1001:1001) ; le bot ne voit JAMAIS la clé Claude
+#   secrets/homeapi_keys        -> homeapi (propriétaire 1002:1002) : clés Jellyseerr, Sonarr, Radarr, SABnzbd
+#   secrets/serpapi_key         -> homeapi (propriétaire 1002:1002) : recherche de vols (Google Flights via SerpApi)
+#   secrets/ntfy_token_gateway  -> gateway (propriétaire 1001:1001) : copie du jeton ntfy, alerte à chaque ouverture du lien magique
+#   secrets/ntfy_token          -> homeapi (propriétaire 1002:1002) : jeton ntfy de l'utilisateur « homegofer », écriture seule sur NTFY_TOPIC
+#   secrets/browser_vnc_password -> browser-perso (propriétaire 1001:1001) : mot de passe de l'affichage noVNC
+#   secrets/homeassistant_token -> homeassistant (propriétaire 1002:1002) : jeton Home Assistant
+#   secrets/pcbridge_token      -> bot + pcbridge (propriétaire 99:100) : authentifie le bot auprès de pcbridge
+#   secrets/mcp_token           -> nodbridge (99:100) : jeton Bearer que Nod présente au pont MCP
+#   secrets/ntfy_token_nodbridge, ntfy_reply_topic -> nodbridge (99:100) : notifications Confirmer/Refuser
+#   secrets/google_token        -> google (propriétaire 1002:1002) : accès Agenda, Contacts et Gmail (lecture, brouillons, envoi confirmé)
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  read_only: true
+
+services:
+  bot:
+    <<: *hardening
+    build: ./bot
+    container_name: homegofer-bot
+    env_file: .env            # réglages uniquement, plus aucun secret
+    environment:
+      - TZ=Europe/Paris
+      - DATA_DIR=/data
+      - BROWSER_URL=http://browser:8000
+      - QDRANT_URL=http://qdrant:6333
+      - VOICE_URL=http://voice:8000
+      - HOMEAPI_URL=http://homeapi:8080
+      - GOOGLE_URL=http://google:8000
+      - BROWSER_PERSO_URL=http://browser-perso:8000
+      - HOMEASSISTANT_URL=http://homeassistant:8080
+      - PRINTER_URL=http://printer:8080
+      - GATEWAY_URL=http://gateway:8090
+      - LOGIN_PUBLIC_URL=${LOGIN_PUBLIC_URL:-https://login.example.com}
+      - BROWSER_PERSO_VIEW_URL=http://${SERVER_IP:?definir SERVER_IP dans .env}:6080/vnc.html?autoconnect=true&resize=scale
+      - ANTHROPIC_BASE_URL=http://keyproxy:8080
+      - ANTHROPIC_API_KEY=cle-gardee-par-keyproxy   # factice : le proxy met la vraie
+      - TELEGRAM_BOT_TOKEN_FILE=/run/secrets/telegram_bot_token
+      - PCBRIDGE_URL=http://${SERVER_IP}:6084
+    secrets:
+      - telegram_bot_token
+      - pcbridge_token
+    volumes:
+      - ${APPDATA_DIR:-.}/data:/data
+    tmpfs:
+      - /tmp
+    mem_limit: 1g
+    pids_limit: 256
+    stop_grace_period: 90s           # laisse finir la réponse en cours lors d'un redéploiement (pas de message perdu)
+    networks: [egress, backend, browsernet, persoctl]
+    depends_on: [keyproxy, homeapi, google, browser, browser-perso, homeassistant, printer, gateway, qdrant, voice, pcbridge]
+
+  keyproxy:
+    <<: *hardening
+    build: ./services/keyproxy
+    container_name: homegofer-keyproxy
+    secrets:
+      - anthropic_api_key
+    mem_limit: 256m
+    pids_limit: 64
+    networks: [egress, backend]
+
+  homeapi:
+    <<: *hardening
+    build: ./services/homeapi
+    container_name: homegofer-homeapi
+    # Seul conteneur qui connaît les clés des services du serveur ; n'expose que quelques routes (voir services/homeapi/server.py).
+    environment:
+      - SERVICES_HOST=${SERVICES_HOST:-${SERVER_IP}}
+      - NTFY_TOPIC=${NTFY_TOPIC:-homegofer}   # sujet privé défini dans .env
+    secrets:
+      - homeapi_keys
+      - serpapi_key
+      - ntfy_token
+    mem_limit: 256m
+    pids_limit: 64
+    networks: [egress, backend]
+
+  google:
+    <<: *hardening
+    build: ./services/google
+    container_name: homegofer-google
+    # Seul conteneur qui détient l'accès Google ; aucune suppression, envoi de mail seulement après Confirmer (voir services/google/server.py).
+    environment:
+      - TZ=Europe/Paris
+    secrets:
+      - google_token
+    mem_limit: 256m
+    pids_limit: 64
+    networks: [egress, backend]   # le navigateur (browsernet) ne peut pas le joindre
+
+  browser:
+    <<: *hardening
+    build: ./services/browser
+    container_name: homegofer-browser
+    # Aucun secret, aucun port publié.
+    environment:
+      - TZ=Europe/Paris
+      - BROWSER_ALLOW_PRIVATE=false   # bloque l'accès au réseau local (serveur, box…)
+    init: true
+    shm_size: 1gb
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 512
+    tmpfs:
+      - /tmp
+      - /home/pwuser
+    networks: [browsernet]
+
+  pcbridge:
+    <<: *hardening
+    build: ./services/pcbridge
+    container_name: homegofer-pcbridge
+    # Pont vers le PC Windows : réveil Wake-on-LAN, commandes PowerShell (lecture directe, le reste
+    # après Confirmer), écran. Seul détenteur du jeton de l'agent Windows (/state/agent_token, créé à l'appairage).
+    # Réseau de l'hôte : nécessaire pour diffuser le paquet magique sur le LAN. Ports 6084 (bot seulement :
+    # réseaux Docker + jeton pcbridge_token) et 6083 (appairage, code à 6 chiffres à usage unique).
+    network_mode: host
+    environment:
+      - TZ=Europe/Paris
+      - PC_IP=${PC_IP:-}
+      - PC_MACS=${PC_MACS:-}   # adresses MAC séparées par des virgules
+      - LAN_NET=${LAN_NET:-192.168.1.0/24}
+    secrets:
+      - pcbridge_token
+    volumes:
+      - ${APPDATA_DIR:-.}/pcbridge-data:/state   # jeton de l'agent, journal pc_log.jsonl
+    mem_limit: 128m
+    pids_limit: 64
+
+  printer:
+    <<: *hardening
+    build: ./services/printer
+    container_name: homegofer-printer
+    # Seul conteneur qui joint l'imprimante du LAN (IPP). Le bot n'a pas accès au réseau local :
+    # il lui passe le fichier, et l'impression n'a lieu qu'avec le jeton créé ici et remis après le clic Confirmer.
+    # Jamais depuis une tâche planifiée ; 60 pages par travail, 150 par jour (voir services/printer/server.py).
+    environment:
+      - TZ=Europe/Paris
+      - PRINTER_HOST=${PRINTER_HOST:-}
+      - PRINTER_PATH=/ipp/print
+    volumes:
+      - ${APPDATA_DIR:-.}/printer-data:/state   # compteur de pages du jour et journal print_log.jsonl
+    tmpfs:
+      - /tmp                         # conversion ghostscript
+    mem_limit: 384m
+    cpus: 2
+    pids_limit: 64
+    networks: [backend, printnet]    # printnet : sortie vers l'imprimante, réseau à lui seul
+
+  homeassistant:
+    <<: *hardening
+    build: ./services/homeassistant
+    container_name: homegofer-homeassistant
+    # Seul conteneur qui détient le jeton Home Assistant ; liste blanche et règles dans services/homeassistant/server.py.
+    environment:
+      - HA_URL=${HA_URL:-http://homeassistant.local:8123}
+    secrets:
+      - homeassistant_token
+    volumes:
+      - ${APPDATA_DIR:-.}/homeassistant-data:/state   # allow.json (liste blanche)
+      - ./examples/homeassistant-allow.json:/srv/allow.example.json:ro   # modèle copié au premier démarrage
+    mem_limit: 128m
+    pids_limit: 64
+    networks: [backend, hanet]       # hanet : sortie vers Home Assistant, réseau à lui seul
+
+  nodbridge:
+    <<: *hardening
+    build: ./services/nodbridge
+    container_name: homegofer-nodbridge
+    # Serveur MCP pour Nod (assistant tiers, facultatif) : PC, Home Assistant et imprimante, sans donner à Nod aucune
+    # clé de ces services. Nod n'a que mcp_token. Les actions risquées attendent un clic Confirmer sur le téléphone
+    # (notification ntfy, réponse lue sur le sujet secret ntfy_reply_topic), jamais un accord du modèle.
+    # Publié sur le LAN seulement : Nod s'y connecte par http://${SERVER_IP}:6085/mcp (Apps > Connect MCP, Bearer).
+    environment:
+      - TZ=Europe/Paris
+      - PCBRIDGE_URL=http://${SERVER_IP}:6084
+      - HOMEASSISTANT_URL=http://homeassistant:8080
+      - PRINTER_URL=http://printer:8080
+      - NTFY_URL=${NTFY_URL:-http://${SERVER_IP}:8095}
+      - NTFY_PUBLIC_URL=${NTFY_PUBLIC_URL:-https://ntfy.example.com}
+      - NTFY_TOPIC=${NTFY_TOPIC:-homegofer}   # même sujet privé que les autres notifications (.env)
+      - ALLOWED_HOSTS=${SERVER_IP}:6085
+    secrets:
+      - mcp_token
+      - pcbridge_token
+      - ntfy_token_nodbridge
+      - ntfy_reply_topic
+    volumes:
+      - ${APPDATA_DIR:-.}/nodbridge-data:/state   # journal nod_log.jsonl
+    ports:
+      - "${SERVER_IP}:6085:8080"     # LAN seulement, jamais 0.0.0.0
+    tmpfs:
+      - /tmp
+    mem_limit: 160m
+    pids_limit: 64
+    networks: [backend, nodnet]      # backend : HA et imprimante ; nodnet : port publié, pcbridge et ntfy sur l'hôte
+    depends_on: [homeassistant, printer, pcbridge]
+
+  site:
+    <<: *hardening
+    image: nginxinc/nginx-unprivileged:alpine
+    container_name: homegofer-site
+    # Pages publiques (accueil + confidentialité) exigées par Google pour publier l'application OAuth.
+    # votre domaine -> tunnel Cloudflare -> ce port ; aucune donnée, fichiers statiques en lecture seule.
+    volumes:
+      - ./examples/site:/usr/share/nginx/html:ro
+    ports:
+      - "${SERVER_IP}:6082:8080"
+    tmpfs:
+      - /tmp
+    mem_limit: 32m
+    pids_limit: 32
+    networks: [sitenet]
+
+  gateway:
+    <<: *hardening
+    build: ./services/gateway
+    container_name: homegofer-gateway
+    # Lien magique : LOGIN_PUBLIC_URL (tunnel Cloudflare + Cloudflare Access) -> ce port, publié sur le LAN seulement.
+    # Jeton à usage unique 10 min, 404 hors passage de main, mot de passe VNC injecté côté serveur.
+    environment:
+      - NTFY_URL=${NTFY_URL:-http://${SERVER_IP}:8095}/${NTFY_TOPIC:-homegofer}
+    secrets:
+      - browser_vnc_password
+      - ntfy_token_gateway
+    ports:
+      - "${SERVER_IP}:6081:8080"
+    mem_limit: 128m
+    pids_limit: 64
+    networks: [portal, persoctl]     # portal : publication du port et alertes ntfy ; persoctl : navigateur et bot
+
+  browser-perso:
+    <<: *hardening
+    build: ./services/browser-perso
+    container_name: homegofer-browser-perso
+    # Navigateur CONNECTÉ : profil persistant (sessions de l'utilisateur), visible et pilotable par lui via noVNC.
+    # Garde-fous dans services/browser-perso/server.py (sites autorisés, champs sensibles, Confirmer, pas de paiement).
+    environment:
+      - TZ=Europe/Paris
+    secrets:
+      - browser_vnc_password
+    volumes:
+      - ${APPDATA_DIR:-.}/browser-perso-data:/perso   # profile/ et state/allow.json (1001:1001, 700)
+    ports:
+      - "${SERVER_IP}:6080:6080"     # noVNC : réseau local seulement, jamais 0.0.0.0
+    init: true
+    shm_size: 1gb
+    mem_limit: 1536m                 # un seul onglet de travail suffit
+    cpus: 3                          # à adapter au serveur
+    pids_limit: 512
+    tmpfs:
+      - /tmp
+      - /home/pwuser
+    networks: [persoweb, persoctl]
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    container_name: homegofer-qdrant
+    restart: unless-stopped
+    environment:
+      - QDRANT__TELEMETRY_DISABLED=true
+    volumes:
+      - ${APPDATA_DIR:-.}/qdrant:/qdrant/storage
+    mem_limit: 1g
+    networks: [backend]               # aucun accès Internet
+
+  voice:
+    <<: *hardening
+    build: ./services/voice                    # modèles whisper « small » et voix Piper fr_FR-siwis inclus dans l'image
+    container_name: homegofer-voice
+    environment:
+      - VOICE_THREADS=4
+      - REMOTE_WHISPER_URL=${REMOTE_WHISPER_URL:-}   # whisper.cpp sur une machine avec GPU ; vide = processeur du serveur
+    mem_limit: 2g
+    cpus: 4
+    tmpfs:
+      - /tmp
+    networks: [backend, egress]       # egress : pour joindre whisper.cpp distant
+
+networks:
+  sitenet: {}
+  nodnet: {}
+  portal: {}
+  hanet: {}
+  printnet: {}
+  persoweb: {}
+  persoctl:
+    internal: true
+  egress: {}
+  backend:
+    internal: true
+  browsernet: {}
+
+secrets:
+  telegram_bot_token:
+    file: ./secrets/telegram_bot_token
+  anthropic_api_key:
+    file: ./secrets/anthropic_api_key
+  homeapi_keys:
+    file: ./secrets/homeapi_keys
+  serpapi_key:
+    file: ./secrets/serpapi_key
+  ntfy_token:
+    file: ./secrets/ntfy_token
+  ntfy_token_gateway:
+    file: ./secrets/ntfy_token_gateway  # même jeton, propriétaire 1001:1001 (le lien magique alerte à chaque ouverture)
+  browser_vnc_password:
+    file: ./secrets/browser_vnc_password
+  homeassistant_token:
+    file: ./secrets/homeassistant_token
+  pcbridge_token:
+    file: ./secrets/pcbridge_token  # 99:100, 400 : partagé entre le bot et pcbridge (pas le jeton de l'agent Windows)
+  mcp_token:
+    file: ./secrets/mcp_token  # 99:100, 400 : le seul jeton que Nod détient (Bearer du pont MCP)
+  ntfy_token_nodbridge:
+    file: ./secrets/ntfy_token_nodbridge  # copie du jeton ntfy « homegofer », 99:100, 400
+  ntfy_reply_topic:
+    file: ./secrets/ntfy_reply_topic  # nom secret du sujet où le téléphone répond Confirmer/Refuser, 99:100, 400
+  google_token:
+    file: ./secrets/google_token  # chown 1002:1002, chmod 400 ; client OAuth (google_client.json) jamais copié sur le serveur
